@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       packages: write # Needed to push docker images to GitHub Container Registry
-      contents: read
+      contents: write # Needed to add the image digest to the release notes
     steps:
     - name: Checkout project
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # tag=v7.0.1
@@ -49,13 +49,54 @@ jobs:
       with:
         images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
 
-    # TODO: Handle multi arch image
+    # No QEMU needed: the Dockerfile cross-compiles on the build platform
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v4
+
     - name: Push Docker image
+      id: build
       uses: docker/build-push-action@v7
       with:
         context: .
+        platforms: linux/amd64,linux/arm64
         build-args: |
           GOPROXY=${{ env.GOPROXY }}
         push: true
         tags: ${{ steps.meta-data.outputs.tags }}
         labels: ${{ steps.meta-data.outputs.labels }}
+
+    - name: Add image digest to release notes
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        TAG: ${{ github.ref_name }}
+        IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+        DIGEST: ${{ steps.build.outputs.digest }}
+      run: |
+        IMAGE="${IMAGE,,}"
+        MARKER='<!-- container-image -->'
+        {
+          echo "$MARKER"
+          echo "## 🐳 Container image"
+          echo
+          echo '```'
+          echo "docker pull ${IMAGE}:${TAG}"
+          echo "docker pull ${IMAGE}@${DIGEST}"
+          echo '```'
+          echo
+          echo "| Platform | Digest |"
+          echo "|----------|--------|"
+          echo "| multi-arch index | \`${DIGEST}\` |"
+          docker buildx imagetools inspect "${IMAGE}@${DIGEST}" --format '{{json .Manifest}}' \
+            | jq -r '.manifests[] | select(.platform.os != "unknown")
+                | "| \(.platform.os)/\(.platform.architecture)\(if .platform.variant then "/" + .platform.variant else "" end) | `\(.digest)` |"'
+        } > image-section.md
+        cat image-section.md >> "$GITHUB_STEP_SUMMARY"
+
+        if ! gh release view "$TAG" --json body -q .body > release-body.md; then
+          echo "::warning::No GitHub release found for $TAG, digest only published in the job summary"
+          exit 0
+        fi
+        # Drop a previously added section so re-runs stay idempotent
+        sed -i "/^${MARKER}\$/,\$d" release-body.md
+        printf '%s\n\n%s\n' "$(cat release-body.md)" "$(cat image-section.md)" > release-notes.md
+        gh release edit "$TAG" --notes-file release-notes.md
